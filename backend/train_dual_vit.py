@@ -2,40 +2,32 @@
 """
 train_dual_vit.py -- Training script for the Dual-ViT MRI forgery detector.
 
-Usage
------
-python train_dual_vit.py \
-    --data_dir   /path/to/processed \
-    --output_dir ./models/dual_vit_checkpoint \
-    --epochs     20 \
-    --warmup_epochs 5 \
-    --batch_size 8 \
-    --lr         2e-5
-
 Dataset layout expected under --data_dir:
     train/
-        real/   *.png  *.jpg  ...
-        fake/   *.png  *.jpg  ...
-    val/
         real/
+            glioma/      *.jpg / *.png
+            meningioma/
+            pituitary/
         fake/
+            glioma/
+            meningioma/
+            pituitary/
+    val/
+        real/ ...
+        fake/ ...
 
-Two-phase training strategy
-----------------------------
+Sub-folders inside real/ and fake/ are optional -- the script recurses
+into them automatically, so both flat and nested layouts work.
+
+Two-phase training
+------------------
 Phase 1 (warmup, epochs 1..warmup_epochs):
-    Both ViT encoders are FROZEN.  Only the fusion head is trained.
-    This teaches the MLP to use CLS-token features before the encoders adapt,
-    preventing the randomly-initialised head from corrupting pretrained weights.
+    Both ViT encoders are FROZEN. Only the fusion head is trained.
 
 Phase 2 (full fine-tuning, remaining epochs):
-    All parameters are unfrozen.  A differential LR is applied:
-        - Fusion head : lr (full learning rate)
-        - Encoders    : lr / 10  (gentle nudge to preserve pretrained features)
-
-Class imbalance handling
-------------------------
-Cross-entropy loss is weighted inversely to class frequency so the model
-cannot cheat by predicting the majority class (fake) for every sample.
+    All parameters unfrozen with differential LR:
+        fusion head  : lr
+        encoders     : lr / 10
 """
 
 from __future__ import annotations
@@ -55,7 +47,6 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from transformers import AutoImageProcessor, ViTModel  # type: ignore
 
-# Allow importing model_service and ela from the same directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from model_service import DualViTClassifier  # noqa: E402
 from ela import generate_ela_image           # noqa: E402
@@ -69,12 +60,17 @@ logger = logging.getLogger(__name__)
 
 class DualViTDataset(Dataset):
     """
-    Loads images from root/{split}/{real,fake}/*.ext
-    and generates ELA on-the-fly for Branch 2.
+    Loads images from root/{split}/{real,fake}/**/*.ext recursively.
 
-    Label convention (matches model_service.py and the original notebook):
-        fake = 0
-        real = 1
+    Supports both:
+        - Flat:   train/real/*.jpg
+        - Nested: train/real/glioma/*.jpg  train/real/meningioma/*.jpg  etc.
+
+    All images under real/ are assigned label=1 (real).
+    All images under fake/ are assigned label=0 (fake).
+
+    Images are grayscale (mode L) -- converted to RGB on load so the
+    ViT-Base image processor receives the expected 3-channel input.
     """
 
     EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"}
@@ -90,19 +86,32 @@ class DualViTDataset(Dataset):
             if not class_dir.is_dir():
                 logger.warning("Missing directory: %s  (skipping)", class_dir)
                 continue
-            for p in sorted(class_dir.iterdir()):
-                if p.suffix.lower() in self.EXTENSIONS:
+
+            subfolder_counts: dict = {}
+            for p in sorted(class_dir.rglob("*")):
+                if p.is_file() and p.suffix.lower() in self.EXTENSIONS:
                     self.samples.append((p, label))
+                    # Track per-subfolder counts for logging
+                    sub = p.parent.name if p.parent != class_dir else "_root_"
+                    subfolder_counts[sub] = subfolder_counts.get(sub, 0) + 1
+
+            logger.info(
+                "  %s/%s: %s",
+                split,
+                class_name,
+                "  ".join(f"{k}={v}" for k, v in sorted(subfolder_counts.items())),
+            )
 
         if not self.samples:
             raise FileNotFoundError(
                 f"No images found under {split_dir}. "
-                "Expected layout: {split}/real/ and {split}/fake/"
+                "Expected: {split}/real/ and {split}/fake/ "
+                "(with optional tumour-type sub-folders inside each)"
             )
 
         counts = Counter(label for _, label in self.samples)
         logger.info(
-            "%s split: %d samples  (fake=%d  real=%d)",
+            "%s split total: %d samples  (fake=%d  real=%d)",
             split, len(self.samples), counts[0], counts[1],
         )
 
@@ -112,6 +121,8 @@ class DualViTDataset(Dataset):
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, int]:
         path, label = self.samples[idx]
         try:
+            # Dataset images are grayscale (mode L, 128x128 JPEG).
+            # Convert to RGB so ViT-Base processor receives 3 channels.
             image = Image.open(path).convert("RGB")
         except Exception as exc:
             logger.warning("Could not open %s: %s -- using blank image.", path, exc)
@@ -125,11 +136,15 @@ class DualViTDataset(Dataset):
         return t_orig, t_ela, label
 
 
+# ---------------------------------------------------------------------------
+# Weighted sampler (handles class imbalance)
+# ---------------------------------------------------------------------------
+
 def make_weighted_sampler(dataset: DualViTDataset) -> WeightedRandomSampler:
     """
     Over-sample the minority class so every batch sees a balanced mix.
-    This complements the weighted loss -- together they are very effective
-    against the 6:1 fake:real imbalance in this dataset.
+    With the new dataset (1:1 balance) this is essentially a no-op,
+    but kept for robustness in case the ratio differs.
     """
     labels = [label for _, label in dataset.samples]
     counts = Counter(labels)
@@ -144,31 +159,23 @@ def make_weighted_sampler(dataset: DualViTDataset) -> WeightedRandomSampler:
 
 
 # ---------------------------------------------------------------------------
-# Training loop
+# Training helpers
 # ---------------------------------------------------------------------------
 
 def set_encoders_frozen(model: DualViTClassifier, frozen: bool) -> None:
-    """Freeze or unfreeze both ViT encoder branches."""
     for param in model.encoder_orig.parameters():
         param.requires_grad = not frozen
     for param in model.encoder_ela.parameters():
         param.requires_grad = not frozen
-    state = "FROZEN" if frozen else "UNFROZEN"
-    logger.info("Encoder branches: %s", state)
+    logger.info("Encoder branches: %s", "FROZEN" if frozen else "UNFROZEN")
 
 
 def build_optimizer(model: DualViTClassifier, lr: float, encoders_frozen: bool):
-    """
-    Differential learning rate:
-        - Fusion head  : lr        (trains faster -- starts from random init)
-        - Encoders     : lr / 10   (trains slowly -- preserves pretrained features)
-    """
-    head_params   = list(model.fusion_head.parameters())
-    enc_params     = (
+    head_params = list(model.fusion_head.parameters())
+    enc_params  = (
         list(model.encoder_orig.parameters()) +
         list(model.encoder_ela.parameters())
     )
-
     if encoders_frozen:
         param_groups = [{"params": head_params, "lr": lr}]
     else:
@@ -176,15 +183,13 @@ def build_optimizer(model: DualViTClassifier, lr: float, encoders_frozen: bool):
             {"params": head_params, "lr": lr},
             {"params": enc_params,  "lr": lr / 10},
         ]
-
     return torch.optim.AdamW(param_groups, weight_decay=1e-4)
 
 
 def compute_class_weights(dataset: DualViTDataset, device: torch.device) -> torch.Tensor:
-    """Inverse-frequency weights for CrossEntropyLoss."""
     labels = [label for _, label in dataset.samples]
     counts = Counter(labels)
-    n_classes = 2  # fake=0, real=1
+    n_classes = 2
     total = len(labels)
     weights = [total / (n_classes * counts[cls]) for cls in range(n_classes)]
     logger.info("Class weights: fake=%.3f  real=%.3f", weights[0], weights[1])
@@ -199,7 +204,6 @@ def run_epoch(
     device: torch.device = torch.device("cpu"),
     train: bool = True,
 ) -> Tuple[float, float]:
-    """Single epoch of training or evaluation. Returns (loss, accuracy)."""
     model.train(train)
     total_loss = correct = total = 0
 
@@ -226,13 +230,17 @@ def run_epoch(
     return total_loss / total, correct / total
 
 
+# ---------------------------------------------------------------------------
+# Main training function
+# ---------------------------------------------------------------------------
+
 def train(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Training on: %s", device)
     if device.type == "cpu":
         logger.warning(
-            "No GPU detected -- training on CPU will be slow (~2-4 hrs for 20 epochs). "
-            "Consider running on a machine with a GPU or in Google Colab."
+            "No GPU detected -- training on CPU will be slow (~4-8 hrs for 15 epochs "
+            "on 3360 images). Consider using a GPU or Google Colab."
         )
 
     backbone = "google/vit-base-patch16-224"
@@ -244,17 +252,26 @@ def train(args: argparse.Namespace) -> None:
     model = DualViTClassifier(enc_orig, enc_ela, hidden_dim=512, dropout=0.3)
     model.to(device)
 
-    # --- Datasets ---
+    logger.info("Loading datasets from: %s", args.data_dir)
     train_ds = DualViTDataset(args.data_dir, "train", processor)
     val_ds   = DualViTDataset(args.data_dir, "val",   processor)
 
-    sampler   = make_weighted_sampler(train_ds)
-    train_dl  = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler,
-                           num_workers=args.workers, pin_memory=(device.type == "cuda"))
-    val_dl    = DataLoader(val_ds,   batch_size=args.batch_size, shuffle=False,
-                           num_workers=args.workers, pin_memory=(device.type == "cuda"))
+    sampler  = make_weighted_sampler(train_ds)
+    train_dl = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        sampler=sampler,
+        num_workers=args.workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    val_dl = DataLoader(
+        val_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.workers,
+        pin_memory=(device.type == "cuda"),
+    )
 
-    # --- Loss with class weighting ---
     class_weights = compute_class_weights(train_ds, device)
     criterion = nn.CrossEntropyLoss(weight=class_weights)
 
@@ -262,14 +279,12 @@ def train(args: argparse.Namespace) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     best_val_acc = 0.0
-    optimizer    = None
-    scheduler    = None
+    optimizer = scheduler = None
 
     for epoch in range(1, args.epochs + 1):
 
-        # ---- Phase transition ----
+        # Phase transitions
         if epoch == 1:
-            # Phase 1: freeze encoders, train only fusion head
             set_encoders_frozen(model, frozen=True)
             optimizer = build_optimizer(model, args.lr, encoders_frozen=True)
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -278,7 +293,6 @@ def train(args: argparse.Namespace) -> None:
             logger.info("--- Phase 1: Fusion-head warmup (%d epochs) ---", args.warmup_epochs)
 
         elif epoch == args.warmup_epochs + 1:
-            # Phase 2: unfreeze encoders with differential LR
             set_encoders_frozen(model, frozen=False)
             optimizer = build_optimizer(model, args.lr, encoders_frozen=False)
             remaining = args.epochs - args.warmup_epochs
@@ -287,13 +301,11 @@ def train(args: argparse.Namespace) -> None:
             )
             logger.info("--- Phase 2: Full fine-tuning (%d epochs) ---", remaining)
 
-        # ---- Train ----
         train_loss, train_acc = run_epoch(
             model, train_dl, criterion, optimizer, device, train=True
         )
         scheduler.step()
 
-        # ---- Validate ----
         val_loss, val_acc = run_epoch(
             model, val_dl, criterion, device=device, train=False
         )
@@ -303,23 +315,24 @@ def train(args: argparse.Namespace) -> None:
             epoch, args.epochs, train_loss, train_acc, val_loss, val_acc,
         )
 
-        # ---- Save best checkpoint ----
         if val_acc > best_val_acc:
             best_val_acc = val_acc
             ckpt_path = output_dir / "dual_vit.pt"
             torch.save(model.state_dict(), str(ckpt_path))
-            logger.info("  >>> Best checkpoint saved (val_acc=%.3f) -> %s", val_acc, ckpt_path)
+            logger.info(
+                "  >>> Best checkpoint saved (val_acc=%.3f) -> %s", val_acc, ckpt_path
+            )
 
-    # Save the processor config so the server can load it automatically.
+    # Save processor config alongside weights so server can load it
     processor.save_pretrained(str(output_dir))
 
     logger.info("=" * 60)
     logger.info("Training complete.  Best val_acc = %.3f", best_val_acc)
-    logger.info("Checkpoint saved to: %s", output_dir)
+    logger.info("Checkpoint: %s", output_dir / "dual_vit.pt")
     logger.info("")
-    logger.info("Next step -- set this in backend/.env:")
+    logger.info("Next step -- add this to backend/.env:")
     logger.info("  DUAL_MODEL_PATH=%s", output_dir.resolve())
-    logger.info("Then restart the backend:  uvicorn server:app --reload --port 8000")
+    logger.info("Then restart: uvicorn server:app --reload --port 8000")
 
 
 # ---------------------------------------------------------------------------
@@ -334,15 +347,17 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--output_dir", default="models/dual_vit_checkpoint",
-        help="Where to save the checkpoint and processor config"
+        help="Where to save dual_vit.pt and processor config"
     )
-    p.add_argument("--epochs",        type=int,   default=20)
-    p.add_argument("--warmup_epochs", type=int,   default=5,
-                   help="Epochs to train only the fusion head (encoders frozen)")
-    p.add_argument("--batch_size",    type=int,   default=8)
+    p.add_argument("--epochs",        type=int,   default=15,
+                   help="Total epochs (default 15 -- appropriate for 3360-image dataset)")
+    p.add_argument("--warmup_epochs", type=int,   default=3,
+                   help="Epochs to train only the fusion head before unfreezing encoders")
+    p.add_argument("--batch_size",    type=int,   default=16,
+                   help="Batch size (default 16; reduce to 8 if GPU OOM)")
     p.add_argument("--lr",            type=float, default=2e-5)
     p.add_argument("--workers",       type=int,   default=0,
-                   help="DataLoader num_workers (use 0 on Windows to avoid multiprocessing issues)")
+                   help="DataLoader num_workers (keep 0 on Windows)")
     return p.parse_args()
 
 
