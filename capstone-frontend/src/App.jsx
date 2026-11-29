@@ -26,10 +26,17 @@ function Pipeline({ activeStep = -1 }) { const steps = [[FileImage, 'Original sc
 
 function UploadZone({ onFile, busy }) {
   const input = useRef(); const [dragging, setDragging] = useState(false);
-  const accept = (file) => { if (!file) return; if (file.size > MAX_SIZE) return toast.error('File exceeds the maximum supported size of 25 MB.'); const valid = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type); if (!valid) return toast.error('Unsupported format. Please upload PNG, JPG, JPEG, or WEBP.'); onFile(file); };
+  const accept = (file) => {
+    if (!file) return;
+    if (file.size > MAX_SIZE) return toast.error('File exceeds the maximum supported size of 25 MB.');
+    const extension = file.name.split('.').pop()?.toLowerCase();
+    const expectedTypes = { png: ['image/png'], jpg: ['image/jpeg', 'image/jpg'], jpeg: ['image/jpeg', 'image/jpg'], webp: ['image/webp'] };
+    if (!expectedTypes[extension]?.includes(file.type)) return toast.error('Unsupported format. Upload a PNG, JPG, JPEG, or WEBP image with a matching file type.');
+    onFile(file);
+  };
   return <div className={`upload-zone ${dragging ? 'dragging' : ''}`} onClick={() => !busy && input.current?.click()} onDragOver={(e) => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(e) => { e.preventDefault(); setDragging(false); accept(e.dataTransfer.files[0]); }} data-testid="upload-dropzone">
-    <input ref={input} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => accept(e.target.files[0])} data-testid="medical-image-file-input" />
-    <div><div className="upload-icon"><UploadCloud size={24} /></div><h3>{busy ? 'Preparing verification…' : 'Drop your medical image here'}</h3><p>or browse files from your workstation</p><span className="browse">DICOM · PNG · JPG · JPEG</span><p style={{ marginTop: 17 }}>Maximum file size: 25 MB · Images are not retained</p></div>
+    <input ref={input} type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/jpg,image/webp" hidden onChange={(e) => accept(e.target.files[0])} data-testid="medical-image-file-input" />
+    <div><div className="upload-icon"><UploadCloud size={24} /></div><h3>{busy ? 'Preparing verification…' : 'Drop your medical image here'}</h3><p>or browse files from your workstation</p><span className="browse">PNG · JPG · JPEG · WEBP</span><p style={{ marginTop: 17 }}>Maximum file size: 25 MB · Images are not retained</p></div>
   </div>;
 }
 
@@ -39,14 +46,131 @@ function Progress({ file, stageIndex }) { const stage = ANALYSIS_STAGES[stageInd
 
 function FileBar({ file, onAnalyze, onRemove }) { return <div className="file-bar" data-testid="selected-file-bar"><div className="file-meta"><FileImage color="var(--cyan)" size={20} /><div><strong data-testid="selected-file-name">{file.name}</strong><small data-testid="selected-file-details">{(file.size / 1024 / 1024).toFixed(2)} MB{file.type ? ` · ${file.type}` : ''}</small></div></div><div style={{ display: 'flex', gap: 7 }}><button className="button ghost" onClick={onRemove} data-testid="remove-file-button"><X size={14} /> Remove</button><button className="button primary" onClick={onAnalyze} data-testid="analyze-image-button">Analyze image <ArrowRight size={14} /></button></div></div>; }
 
-function Probabilities({ result }) { const rows = [['Fake', result.probabilities.fake, 'alert'], ['Real', result.probabilities.real, '']]; return <div className="panel" data-testid="probability-panel"><h3>Confidence distribution</h3><div className="prob-row"><div className="prob-label"><span>Confidence</span><span data-testid="confidence-distribution">{(result.confidence * 100).toFixed(2)}%</span></div><div className="bar"><i style={{ width: `${result.confidence * 100}%` }} /></div></div>{rows.map(([name, value, tone]) => <div className="prob-row" key={name}><div className="prob-label"><span>{name}</span><span data-testid={`probability-${name.toLowerCase()}`}>{(value * 100).toFixed(2)}%</span></div><div className={`bar ${tone}`}><i style={{ width: `${value * 100}%` }} /></div></div>)}<div className="disclaimer" data-testid="diagnostic-disclaimer">Model confidence is an authenticity signal only and is not clinical diagnostic evidence.</div></div>; }
+function Probabilities({ result }) {
+  const rows = [['Fake', result.probabilities.fake, 'alert'], ['Real', result.probabilities.real, '']];
+  const featureLabels = { ela_mean: 'ELA mean', ela_std: 'ELA standard deviation', ela_max: 'ELA maximum', ela_hot_fraction: 'ELA hot-pixel fraction', noise_std: 'Noise standard deviation', width: 'Image width', height: 'Image height' };
+  return <div className="panel" data-testid="probability-panel">
+    <h3>Authenticity prediction</h3>
+    <p data-testid="analysis-prediction"><strong>{result.prediction}</strong> · confidence {(result.confidence * 100).toFixed(2)}%</p>
+    <div className="prob-row"><div className="prob-label"><span>Confidence</span><span data-testid="confidence-distribution">{(result.confidence * 100).toFixed(2)}%</span></div><div className="bar"><i style={{ width: `${result.confidence * 100}%` }} /></div></div>
+    {rows.map(([name, value, tone]) => <div className="prob-row" key={name}><div className="prob-label"><span>{name}</span><span data-testid={`probability-${name.toLowerCase()}`}>{(value * 100).toFixed(2)}%</span></div><div className={`bar ${tone}`}><i style={{ width: `${value * 100}%` }} /></div></div>)}
+    <div className="explain"><strong>Analysis summary</strong><p data-testid="analysis-summary">{result.summary}</p><p>Verification ID: <span data-testid="verification-id">{result.verificationId}</span></p><p>Analyzed: <time dateTime={result.timestamp}>{new Date(result.timestamp).toLocaleString()}</time></p></div>
+    <div className="explain"><strong>Forensic signals</strong><dl data-testid="forensic-features">{Object.entries(result.features).map(([key, value]) => <div key={key} className="prob-label"><dt>{featureLabels[key] || key}</dt><dd>{Number(value).toLocaleString(undefined, { maximumFractionDigits: 4 })}</dd></div>)}</dl></div>
+    <div className="disclaimer" data-testid="diagnostic-disclaimer">Model confidence is an authenticity signal only and is not clinical diagnostic evidence.</div>
+  </div>;
+}
+
 
 function Results({ result, file, reset }) {
   const [view, setView] = useState('original');
+  const [showGradcam, setShowGradcam] = useState(false);
   const showingEla = view === 'ela';
-  const imageSource = showingEla ? result.elaImage : file.preview;
-  const imageAlt = showingEla ? `Error level analysis for ${file.name}` : `Uploaded medical image: ${file.name}`;
-  return <section className="results content-width" data-testid="analysis-results"><div className="result-head"><div className="result-status"><div className="status-mark"><ShieldCheck size={25} /></div><div><div className="eyebrow">Analysis result</div><h2 data-testid="confidence-result">Confidence {(result.confidence * 100).toFixed(2)}%</h2><p>{file.name}</p></div></div><div className="result-actions"><button className="button ghost" onClick={reset} data-testid="analyze-another-button">Analyze another</button></div></div><div className="result-grid"><div className="panel"><div className="section-label"><div><h3>{showingEla ? 'ELA representation' : 'Uploaded image'}</h3><p>{showingEla ? 'Error Level Analysis visualization' : 'Original uploaded scan'}</p></div><div className="image-toggle" role="group" aria-label="Image view"><button className={`tab ${!showingEla ? 'active' : ''}`} onClick={() => setView('original')} data-testid="show-original-button">Original</button><button className={`tab ${showingEla ? 'active' : ''}`} onClick={() => setView('ela')} disabled={!result.elaImage} data-testid="show-ela-button">View ELA</button></div></div><div className={`viewer ${showingEla ? 'ela-viewer' : ''}`} data-testid="comparison-viewer">{imageSource ? <img src={imageSource} alt={imageAlt} /> : <p>{showingEla ? 'ELA image is not included in this API response. Restart the backend and analyze the image again.' : 'Preview is unavailable for this file type.'}</p>}</div></div><Probabilities result={result} /></div></section>;
+  const gradcamSource = showingEla ? result.gradcamEla : result.gradcamOriginal;
+  const hasGradcam = Boolean(gradcamSource);
+  const gradcamActive = showGradcam && hasGradcam;
+
+  const baseSource = showingEla ? result.elaImage : file.preview;
+  const imageSource = gradcamActive ? gradcamSource : baseSource;
+
+  const title = gradcamActive
+    ? (showingEla ? 'ELA · GradCAM attention' : 'Original scan · GradCAM attention')
+    : (showingEla ? 'ELA representation' : 'Uploaded image');
+  const subtitle = gradcamActive
+    ? (showingEla
+        ? 'Compression-artefact regions that influenced the ELA branch'
+        : 'Scan regions that influenced the original-image branch')
+    : (showingEla ? 'Error Level Analysis visualization' : 'Original uploaded scan');
+  const imageAlt = gradcamActive
+    ? `${title} for ${file.name}`
+    : (showingEla ? `Error level analysis for ${file.name}` : `Uploaded medical image: ${file.name}`);
+
+  const width = result.features?.width ? Math.round(result.features.width) : null;
+  const height = result.features?.height ? Math.round(result.features.height) : null;
+
+  return (
+    <section className="results content-width" data-testid="analysis-results">
+      <div className="result-head">
+        <div className="result-status">
+          <div className="status-mark"><ShieldCheck size={25} /></div>
+          <div>
+            <div className="eyebrow">Analysis result</div>
+            <h2 data-testid="confidence-result">{result.prediction} · {(result.confidence * 100).toFixed(2)}% confidence</h2>
+            <p>{file.name}{width && height ? ` · ${width} × ${height} px` : ''}</p>
+          </div>
+        </div>
+        <div className="result-actions">
+          <button className="button ghost" onClick={reset} data-testid="analyze-another-button">Analyze another</button>
+        </div>
+      </div>
+
+      <div className="result-grid">
+        <div className="panel inspector-panel">
+          <div className="section-label inspector-head">
+            <div>
+              <h3>{title}</h3>
+              <p>{subtitle}</p>
+            </div>
+            <div className="viewer-controls">
+              <div className="image-toggle" role="group" aria-label="Image view">
+                <button
+                  className={`tab ${!showingEla ? 'active' : ''}`}
+                  onClick={() => setView('original')}
+                  data-testid="show-original-button"
+                >
+                  Original
+                </button>
+                <button
+                  className={`tab ${showingEla ? 'active' : ''}`}
+                  onClick={() => setView('ela')}
+                  disabled={!result.elaImage}
+                  data-testid="show-ela-button"
+                >
+                  View ELA
+                </button>
+              </div>
+              <button
+                type="button"
+                className={`tab gradcam-toggle ${gradcamActive ? 'active' : ''}`}
+                onClick={() => setShowGradcam((prev) => !prev)}
+                disabled={!hasGradcam}
+                aria-pressed={gradcamActive}
+                title={hasGradcam ? 'Toggle GradCAM explainability overlay for the selected view' : 'GradCAM overlay is unavailable for this mode'}
+                data-testid="toggle-gradcam-button"
+              >
+                <Activity size={12} />
+                <span>{gradcamActive ? 'GradCAM: On' : 'GradCAM'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div
+            className={`viewer ${showingEla ? 'ela-viewer' : ''} ${gradcamActive ? 'gradcam-viewer' : ''}`}
+            data-testid="comparison-viewer"
+          >
+            {imageSource ? (
+              <img src={imageSource} alt={imageAlt} />
+            ) : (
+              <p className="viewer-empty">
+                {showingEla
+                  ? 'ELA image is not included in this API response. Restart the backend and analyze the image again.'
+                  : 'Preview is unavailable for this file type.'}
+              </p>
+            )}
+          </div>
+
+          {gradcamActive && (
+            <div className="gradcam-legend" data-testid="gradcam-legend">
+              <span>Low attention</span>
+              <div className="gradcam-scale" aria-hidden="true" />
+              <span>High attention</span>
+            </div>
+          )}
+        </div>
+
+        <Probabilities result={result} />
+      </div>
+    </section>
+  );
 }
 
 function Home() {

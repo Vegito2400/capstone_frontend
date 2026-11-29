@@ -52,6 +52,8 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
+import gradcam as _gradcam
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -60,6 +62,40 @@ logger = logging.getLogger(__name__)
 
 _BACKEND_DIR = Path(__file__).resolve().parent
 _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(_BACKEND_DIR / ".env")
+except ImportError:
+    pass
+
+def _adapt_state_dict_keys(state: dict, target_keys: set) -> dict:
+    """Remap checkpoint keys between transformers version naming schemes."""
+    if set(state.keys()) == target_keys:
+        return state
+
+    import re
+    remap_rules = [
+        (r"\.encoder\.layer\.(\d+)\.attention\.attention\.query\.", r".layers.\1.attention.q_proj."),
+        (r"\.encoder\.layer\.(\d+)\.attention\.attention\.key\.",   r".layers.\1.attention.k_proj."),
+        (r"\.encoder\.layer\.(\d+)\.attention\.attention\.value\.", r".layers.\1.attention.v_proj."),
+        (r"\.encoder\.layer\.(\d+)\.attention\.output\.dense\.",    r".layers.\1.attention.o_proj."),
+        (r"\.encoder\.layer\.(\d+)\.intermediate\.dense\.",         r".layers.\1.mlp.fc1."),
+        (r"\.encoder\.layer\.(\d+)\.output\.dense\.",               r".layers.\1.mlp.fc2."),
+        (r"\.encoder\.layer\.(\d+)\.layernorm_before\.",            r".layers.\1.layernorm_before."),
+        (r"\.encoder\.layer\.(\d+)\.layernorm_after\.",             r".layers.\1.layernorm_after."),
+    ]
+    new_state = {}
+    for k, v in state.items():
+        new_k = k
+        for pattern, repl in remap_rules:
+            new_k = re.sub(pattern, repl, new_k)
+        new_state[new_k] = v
+
+    if set(new_state.keys()) & target_keys:
+        logger.info("Automatically adapted checkpoint keys to local transformers architecture.")
+        return new_state
+    return state
 
 
 def _resolve_path(env_key: str) -> str:
@@ -200,6 +236,7 @@ def _load_dual_checkpoint() -> DualViTClassifier:
         enc_ela = ViTModel.from_pretrained(backbone)
         model = DualViTClassifier(enc_orig, enc_ela)
         state = torch.load(dual_pt, map_location=_device, weights_only=True)
+        state = _adapt_state_dict_keys(state, set(model.state_dict().keys()))
         model.load_state_dict(state)
         logger.info("Loaded flat dual_vit.pt checkpoint from %s", DUAL_MODEL_PATH)
 
@@ -345,7 +382,8 @@ def _preprocess_image(
 def _run_dual_model(
     original_image: Image.Image,
     ela_image: Image.Image,
-) -> Tuple[float, float]:
+    compute_heatmaps: bool = False,
+) -> Tuple:
     """
     Forward-pass both branches and return (fake_prob, real_prob).
 
@@ -371,7 +409,16 @@ def _run_dual_model(
 
     fake_prob = float(probs[0])
     real_prob = float(probs[1])
-    return fake_prob, real_prob
+    heatmap_orig = None
+    heatmap_ela = None
+    if compute_heatmaps:
+        try:
+            heatmap_orig, heatmap_ela = _gradcam.compute_gradcam(
+                model, t_orig, t_ela, original_image, ela_image,
+            )
+        except Exception as exc:
+            logger.warning("GradCAM skipped: %s", exc)
+    return fake_prob, real_prob, heatmap_orig, heatmap_ela
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +464,9 @@ def predict(
     """
     if _MODE in ("dual_checkpoint", "single_checkpoint"):
         try:
-            fake_prob, real_prob = _run_dual_model(original_image, ela_image)
+            fake_prob, real_prob, heatmap_orig, heatmap_ela = _run_dual_model(
+                original_image, ela_image, compute_heatmaps=True
+            )
 
             if _MODE == "dual_checkpoint":
                 summary = (
@@ -437,9 +486,11 @@ def predict(
         except Exception as exc:
             logger.error("DualViT inference failed (%s); falling back to heuristic.", exc)
             fake_prob, real_prob = _heuristic_fallback(features)
+            heatmap_orig, heatmap_ela = None, None
             summary = f"Heuristic fallback (model error: {exc})."
     else:
         fake_prob, real_prob = _heuristic_fallback(features)
+        heatmap_orig, heatmap_ela = None, None
         summary = (
             "Heuristic analysis -- neither DUAL_MODEL_PATH nor MODEL_PATH is "
             "configured. Set DUAL_MODEL_PATH to enable the trained Dual-ViT model."
@@ -456,4 +507,6 @@ def predict(
             "real": float(round(real_prob, 4)),
         },
         "summary": summary,
+        "gradcam_orig": heatmap_orig,
+        "gradcam_ela": heatmap_ela,
     }

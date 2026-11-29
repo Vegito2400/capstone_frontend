@@ -6,11 +6,13 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
-from typing import List, Dict
+from typing import List, Dict, Optional
+from PIL import Image
 import uuid
 from datetime import datetime, timezone
 import base64
 import io
+from contextlib import asynccontextmanager
 
 ROOT_DIR = Path(__file__).resolve().parent
 load_dotenv(ROOT_DIR / ".env")
@@ -20,15 +22,26 @@ import forensics
 import model_service
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB, matches frontend limit
-ALLOWED_CONTENT_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
+ALLOWED_UPLOADS = {
+    ".png": ({"image/png"}, "PNG"),
+    ".jpg": ({"image/jpeg", "image/jpg"}, "JPEG"),
+    ".jpeg": ({"image/jpeg", "image/jpg"}, "JPEG"),
+    ".webp": ({"image/webp"}, "WEBP"),
+}
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    client.close()
+
+
 # Create the main app without a prefix
-app = FastAPI()
+app = FastAPI(lifespan=lifespan)
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
@@ -64,6 +77,8 @@ class AnalysisResult(BaseModel):
     summary: str
     features: Dict[str, float]
     elaImage: str
+    gradcamOriginal: Optional[str] = ""
+    gradcamEla: Optional[str] = ""
 
 
 # Add your routes to the router instead of directly to app
@@ -105,17 +120,34 @@ async def analyze_image(file: UploadFile = File(...)):
     metadata is persisted, matching the "images are not retained" promise
     shown in the UI.
     """
-    if file.content_type not in ALLOWED_CONTENT_TYPES:
-        raise HTTPException(status_code=400, detail="Unsupported file type. Please upload PNG, JPG or JPEG.")
+    suffix = Path(file.filename or "").suffix.lower()
+    allowed = ALLOWED_UPLOADS.get(suffix)
+    if allowed is None or file.content_type not in allowed[0]:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Please upload a PNG, JPG, JPEG or WEBP image with a matching file type.",
+        )
 
-    file_bytes = await file.read()
-    if len(file_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail="File exceeds the maximum supported size of 25 MB.")
+    chunks = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(min(1024 * 1024, MAX_UPLOAD_BYTES + 1 - total_bytes))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=400, detail="File exceeds the maximum supported size of 25 MB.")
+    file_bytes = b"".join(chunks)
 
     try:
+        with Image.open(io.BytesIO(file_bytes)) as decoded_image:
+            actual_format = decoded_image.format
         image = forensics.load_image(file_bytes)
     except Exception:
         raise HTTPException(status_code=400, detail="Could not read this file as an image.")
+    if actual_format != allowed[1]:
+        raise HTTPException(status_code=400, detail="File extension and content type do not match the image format.")
 
     # Generate the visual ELA map with the dedicated ELA module. The map is
     # processed and returned in memory only; no uploaded image is retained.
@@ -127,6 +159,17 @@ async def analyze_image(file: UploadFile = File(...)):
     ela_image.save(ela_buffer, format="PNG", optimize=True)
     ela_data_url = "data:image/png;base64," + base64.b64encode(ela_buffer.getvalue()).decode("ascii")
 
+    # Convert GradCAM PIL images to base64 data URLs (empty string if unavailable)
+    def _pil_to_data_url(img) -> str:
+        if img is None:
+            return ""
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    gradcam_orig_url = _pil_to_data_url(prediction.get("gradcam_orig"))
+    gradcam_ela_url  = _pil_to_data_url(prediction.get("gradcam_ela"))
+
     result = AnalysisResult(
         filename=file.filename or "upload",
         prediction=prediction["prediction"],
@@ -137,6 +180,8 @@ async def analyze_image(file: UploadFile = File(...)):
         summary=prediction["summary"],
         features=features,
         elaImage=ela_data_url,
+        gradcamOriginal=gradcam_orig_url,
+        gradcamEla=gradcam_ela_url,
     )
 
     # MongoDB persistence disabled temporarily so the API can be
@@ -173,6 +218,3 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()

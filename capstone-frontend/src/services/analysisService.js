@@ -2,7 +2,7 @@
 // the FastAPI server used during development.
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api').replace(/\/$/, '');
 
-/** Sends an image to the API and returns only values used by the results UI. */
+/** Sends an image to the API and preserves the complete analysis result. */
 export async function analyzeImage(file, onProgress = () => {}) {
 	if (!file) throw new Error('Select an image before starting an analysis.');
 
@@ -23,12 +23,39 @@ export async function analyzeImage(file, onProgress = () => {}) {
 		throw new Error(detail || `The analysis service returned HTTP ${response.status}.`);
 	}
 
-	const { confidence, probabilities, elaImage } = payload;
-	if (!Number.isFinite(confidence) || !probabilities || !Number.isFinite(probabilities.fake) || !Number.isFinite(probabilities.real)) {
+	const {
+		prediction, confidence, probabilities,
+		elaImage, gradcamOriginal, gradcamEla,
+		verificationId, timestamp, summary, features, filename,
+	} = payload;
+
+	if (
+		!['Fake', 'Real'].includes(prediction) ||
+		!Number.isFinite(confidence) ||
+		!probabilities ||
+		!Number.isFinite(probabilities.fake) ||
+		!Number.isFinite(probabilities.real) ||
+		typeof verificationId !== 'string' ||
+		typeof timestamp !== 'string' ||
+		typeof summary !== 'string' ||
+		!features ||
+		typeof features !== 'object'
+	) {
 		throw new Error('The analysis service returned an invalid result.');
 	}
 
 	onProgress(1, 'Analysis complete');
-	return { confidence, probabilities: { fake: probabilities.fake, real: probabilities.real }, elaImage };
+	return {
+		prediction,
+		confidence,
+		probabilities: { fake: probabilities.fake, real: probabilities.real },
+		elaImage,
+		gradcamOriginal: gradcamOriginal || '',
+		gradcamEla: gradcamEla || '',
+		verificationId,
+		timestamp,
+		summary,
+		features,
+		filename,
+	};
 }
-
