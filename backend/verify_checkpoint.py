@@ -50,15 +50,21 @@ print(f"      {len(state)} keys in state dict")
 
 print("\n[2/4] Building DualViTClassifier ...")
 sys.path.insert(0, str(Path(__file__).parent))
-from transformers import ViTModel, AutoImageProcessor
-from model_service import DualViTClassifier
+from transformers import ViTConfig, ViTModel, AutoImageProcessor
+from model_service import DualViTClassifier, _adapt_state_dict_keys
 
 backbone = "google/vit-base-patch16-224"
-enc_orig = ViTModel.from_pretrained(backbone)
-enc_ela  = ViTModel.from_pretrained(backbone)
+try:
+    vit_config = ViTConfig.from_pretrained(backbone, local_files_only=True)
+except Exception:
+    vit_config = ViTConfig()
+
+enc_orig = ViTModel(vit_config)
+enc_ela  = ViTModel(vit_config)
 model = DualViTClassifier(enc_orig, enc_ela, hidden_dim=512, dropout=0.3)
 
-print("\n[3/4] Loading state dict into model ...")
+print("\n[3/4] Adapting & loading state dict into model ...")
+state = _adapt_state_dict_keys(state, set(model.state_dict().keys()))
 missing, unexpected = model.load_state_dict(state, strict=False)
 if missing:
     print(f"      WARNING: Missing keys ({len(missing)}): {missing[:5]}")

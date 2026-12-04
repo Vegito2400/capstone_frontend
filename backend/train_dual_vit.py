@@ -168,7 +168,8 @@ def set_selective_frozen(model: DualViTClassifier, num_blocks: int = 0) -> None:
         for p in enc.parameters():
             p.requires_grad = False
         if num_blocks > 0:
-            for layer in enc.encoder.layer[-num_blocks:]:
+            blocks = enc.layers if hasattr(enc, "layers") else enc.encoder.layer
+            for layer in blocks[-num_blocks:]:
                 for p in layer.parameters():
                     p.requires_grad = True
             if hasattr(enc, "layernorm"):

@@ -215,7 +215,7 @@ def _load_hf_vit_model(checkpoint: str):
 
 def _load_dual_checkpoint() -> DualViTClassifier:
     """Load a DualViTClassifier saved with torch.save(model.state_dict(), ...)."""
-    from transformers import ViTModel, AutoImageProcessor  # type: ignore
+    from transformers import ViTConfig, ViTModel, AutoImageProcessor  # type: ignore
 
     # Load the two base encoders.  The checkpoint directory must contain:
     #   encoder_orig/  -- a valid HF ViT checkpoint
@@ -230,14 +230,25 @@ def _load_dual_checkpoint() -> DualViTClassifier:
 
     if os.path.isfile(dual_pt):
         # Flat checkpoint: full state dict saved directly from DualViTClassifier.
-        # We must re-create the architecture with the correct backbone first.
+        # Instantiate ViT-Base config locally so 100% of weights come from dual_vit.pt
+        # without unnecessary Hugging Face Hub weight downloads.
         backbone = "google/vit-base-patch16-224"
-        enc_orig = ViTModel.from_pretrained(backbone)
-        enc_ela = ViTModel.from_pretrained(backbone)
+        vit_config = None
+        for cfg_source in (DUAL_MODEL_PATH, backbone):
+            try:
+                vit_config = ViTConfig.from_pretrained(cfg_source, local_files_only=True)
+                break
+            except Exception:
+                continue
+        if vit_config is None:
+            vit_config = ViTConfig()
+
+        enc_orig = ViTModel(vit_config)
+        enc_ela = ViTModel(vit_config)
         model = DualViTClassifier(enc_orig, enc_ela)
         state = torch.load(dual_pt, map_location=_device, weights_only=True)
         state = _adapt_state_dict_keys(state, set(model.state_dict().keys()))
-        model.load_state_dict(state)
+        model.load_state_dict(state, strict=True)
         logger.info("Loaded flat dual_vit.pt checkpoint from %s", DUAL_MODEL_PATH)
 
         # Processors: look for preprocessor_config.json inside DUAL_MODEL_PATH,
